@@ -1,0 +1,101 @@
+<?php
+/**
+ * Retroactive recompute for the wholesale deposit-return fix (DBP-10514).
+ *
+ * Reopens invoices that were previously auto-closed by deposit returns / bottle
+ * credits / adjustments on wholesale accounts. It recomputes each account with
+ * func_pay_invoices(): with the fix active, non-payment credit no longer covers an
+ * invoice, so invoices only "paid" by deposits reopen while invoices covered by real
+ * payments (I/O, oldest-first) stay paid. Deposit/credit rows are NOT deleted.
+ *
+ * SAFE BY DEFAULT: dry-run wraps each account in a transaction and ROLLS BACK, so it
+ * only REPORTS what would reopen and changes nothing. --apply persists, and first
+ * backs up the current paid flags to a timestamped table so a run is reversible.
+ *
+ *   DRY-RUN one account (by customer #):
+ *     vagrant ssh -c "cd /var/www/html && php scripts/reapply_wholesale_invoice_matching.php --customer_id=1048334"
+ *   DRY-RUN one account (by login):   ... --login=SOMELOGIN
+ *   DRY-RUN all WH accounts:          ... (no --login/--customer_id)
+ *   APPLY FOR REAL:                   ... --customer_id=1048334 --apply
+ *   Custom membership prefix:         ... --prefix=WH
+ */
+define('AREA_TYPE', 'A');
+require_once dirname(__DIR__) . "/top.inc.php";
+require_once $dbp_dir . "/config.php";
+
+$opts     = getopt('', ['apply', 'login:', 'customer_id:', 'prefix:']);
+$APPLY    = isset($opts['apply']);
+$PREFIX   = isset($opts['prefix'])      ? $opts['prefix']      : 'WH';
+$ONELOGIN = isset($opts['login'])       ? $opts['login']       : null;
+$CUSTID   = isset($opts['customer_id']) ? (int)$opts['customer_id'] : null;
+
+// Make the fix active for this recompute regardless of whether the DB config is set
+// yet, and consistent with $PREFIX. (For a real --apply, also enable it in dbp_config
+// so later natural recomputes keep the fix.)
+global $config;
+$config['deposit_no_autoapply_membership'] = $PREFIX;
+
+// Resolve target account(s).
+if ($CUSTID !== null) {
+    $login = db_query_builder()->select('login')->from('customers')
+        ->where('customer_id = :cid AND usertype = :ut')
+        ->setParameter('cid', $CUSTID)->setParameter('ut', 'C')->fetchCell();
+    if (!$login) { fwrite(STDERR, "No customer with customer_id=$CUSTID\n"); exit(1); }
+    $logins = [$login];
+} elseif ($ONELOGIN !== null) {
+    $logins = [$ONELOGIN];
+} else {
+    $logins = db_query_builder()->select('login')->from('customers')
+        ->where('usertype = :ut AND membership LIKE :pfx')
+        ->setParameter('ut', 'C')->setParameter('pfx', $PREFIX . '%')->fetchColumn();
+}
+
+echo ($APPLY ? "APPLY" : "DRY-RUN") . "  |  prefix='$PREFIX'  |  " . count($logins) . " account(s)\n\n";
+
+function paid_invoice_ids($login) {
+    return db_query_builder()->select('payment_orderid')->from('payments')
+        ->where("payment_login = :l AND payment_type = 'U' AND payment_paid = 'Y'")
+        ->setParameter('l', $login)->fetchColumn();
+}
+
+$backupTable = null;
+if ($APPLY) {
+    $backupTable = 'dbp_payments_paid_bak_' . date('Ymd_His');
+    db_query("CREATE TABLE `$backupTable` (payment_id INT PRIMARY KEY, payment_login VARCHAR(255), payment_paid CHAR(1))");
+    echo "Backup table created: $backupTable\n";
+    echo "  Undo with: UPDATE dbp_payments p JOIN `$backupTable` b ON p.payment_id=b.payment_id SET p.payment_paid=b.payment_paid;\n\n";
+}
+
+$totalReopened = 0;
+$accountsChanged = 0;
+foreach ($logins as $login) {
+    $before = paid_invoice_ids($login);
+
+    if ($APPLY) {
+        db_query("INSERT INTO `$backupTable` (payment_id, payment_login, payment_paid)
+                  SELECT payment_id, payment_login, payment_paid FROM dbp_payments
+                  WHERE payment_login = '" . db_escape($login) . "'");
+        func_pay_invoices($login);
+        $after = paid_invoice_ids($login);
+    } else {
+        db_query("START TRANSACTION");
+        func_pay_invoices($login);
+        $after = paid_invoice_ids($login);
+        db_query("ROLLBACK");
+    }
+
+    $reopened = array_values(array_diff($before, $after)); // paid -> open
+    $nowPaid  = array_values(array_diff($after, $before)); // open -> paid (real payments)
+    if ($reopened || $nowPaid) {
+        $accountsChanged++;
+        printf("  %-24s  reopened: %2d   newly-paid: %2d\n", $login, count($reopened), count($nowPaid));
+        if ($reopened) echo "      reopened invoices: " . implode(', ', $reopened) . "\n";
+    }
+    $totalReopened += count($reopened);
+}
+
+echo "\n" . ($APPLY ? "APPLIED" : "DRY-RUN (nothing persisted)") . ": "
+    . "$totalReopened invoice(s) " . ($APPLY ? "reopened" : "would reopen")
+    . " across $accountsChanged of " . count($logins) . " account(s).\n";
+if (!$APPLY) echo "Re-run with --apply to persist (a reversible backup table is created first).\n";
+echo "NOTE: rewrites payment_paid only; deposit/credit rows are untouched; does not prune dbp_payments_pay_log.\n";
